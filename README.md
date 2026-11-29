@@ -71,6 +71,7 @@
 | 纹理着色器 | ✅ 我写的 |
 | Bump / Displacement 着色器（含 TBN） | ✅ 我写的 |
 | 纹理边界钳位（修复越界崩溃） | ✅ 我写的 |
+| 4× MSAA 抗锯齿（逐采样点深度 + resolve） | ✅ 我写的 |
 | `Triangle` / `Texture` 数据结构 | 框架提供 |
 | OBJ 解析（`OBJ_Loader.h`） | 框架提供 |
 | 命令行与显示框架 | 框架提供 |
