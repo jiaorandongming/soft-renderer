@@ -1,4 +1,5 @@
 #include <iostream>
+#include <chrono>
 #include <opencv2/opencv.hpp>
 
 #include "global.hpp"
@@ -398,7 +399,10 @@ int main(int argc, const char** argv)
         r.set_view(get_view_matrix(eye_pos));
         r.set_projection(get_projection_matrix(45.0, 1, 0.1, 50));
 
+        auto t_start = std::chrono::high_resolution_clock::now();
         r.draw(TriangleList);
+        auto t_end = std::chrono::high_resolution_clock::now();
+        std::cout << "[draw] " << std::chrono::duration<double, std::milli>(t_end - t_start).count() << " ms" << std::endl;
         cv::Mat image(700, 700, CV_32FC3, r.frame_buffer().data());
         image.convertTo(image, CV_8UC3, 1.0f);
         cv::cvtColor(image, image, cv::COLOR_RGB2BGR);

@@ -6,6 +6,7 @@
 #include "rasterizer.hpp"
 #include <opencv2/opencv.hpp>
 #include <math.h>
+#include <cstdlib>
 
 
 rst::pos_buf_id rst::rasterizer::load_positions(const std::vector<Eigen::Vector3f> &positions)
@@ -238,6 +239,15 @@ void rst::rasterizer::draw(std::vector<Triangle *> &TriangleList) {
         // Also pass view space vertice position
         rasterize_triangle(newtri, viewspace_pos);
     }
+
+    // MSAA resolve：4 个采样点求平均，写回帧缓冲
+    if (msaa)
+    {
+        int N = width * height;
+        for (int i = 0; i < N; ++i)
+            frame_buf[i] = (msaa_color[i] + msaa_color[N + i]
+                          + msaa_color[2 * N + i] + msaa_color[3 * N + i]) / 4.0f;
+    }
 }
 
 static Eigen::Vector3f interpolate(float alpha, float beta, float gamma, const Eigen::Vector3f& vert1, const Eigen::Vector3f& vert2, const Eigen::Vector3f& vert3, float weight)
@@ -257,11 +267,31 @@ static Eigen::Vector2f interpolate(float alpha, float beta, float gamma, const E
 }
 
 //Screen space rasterization
+// 浮点坐标的三角形内外判定（MSAA 需要亚像素位置）
+static bool insideTriangleF(float x, float y, const Vector4f* _v)
+{
+    Vector3f v[3];
+    for (int i = 0; i < 3; i++)
+        v[i] = Vector3f(_v[i].x(), _v[i].y(), 1.0f);
+    Vector3f f0 = v[1].cross(v[0]);
+    Vector3f f1 = v[2].cross(v[1]);
+    Vector3f f2 = v[0].cross(v[2]);
+    Vector3f p(x, y, 1.0f);
+    return (p.dot(f0) * f0.dot(v[2]) > 0)
+        && (p.dot(f1) * f1.dot(v[0]) > 0)
+        && (p.dot(f2) * f2.dot(v[1]) > 0);
+}
+
 void rst::rasterizer::rasterize_triangle(const Triangle& t, const std::array<Eigen::Vector3f, 3>& view_pos) 
 {
     auto v = t.toVector4();
 
-    // ---- 包围盒 ----
+    // 4 个亚像素采样点（2x2）
+    static const float kSub[4][2] = {
+        {0.25f, 0.25f}, {0.25f, 0.75f}, {0.75f, 0.25f}, {0.75f, 0.75f}
+    };
+    const int N = width * height;
+
     int minX = std::max(0, (int)std::floor(std::min({v[0].x(), v[1].x(), v[2].x()})));
     int maxX = std::min(width  - 1, (int)std::ceil(std::max({v[0].x(), v[1].x(), v[2].x()})));
     int minY = std::max(1, (int)std::floor(std::min({v[0].y(), v[1].y(), v[2].y()})));
@@ -271,11 +301,24 @@ void rst::rasterizer::rasterize_triangle(const Triangle& t, const std::array<Eig
     {
         for (int y = minY; y <= maxY; ++y)
         {
-            if (!insideTriangle(x, y, t.v)) continue;
+            // ---- 覆盖率：哪些子采样点在三角形内 ----
+            bool cov[4] = {false, false, false, false};
+            int count = 0;
+            if (msaa)
+            {
+                for (int s = 0; s < 4; ++s)
+                    if (insideTriangleF(x + kSub[s][0], y + kSub[s][1], t.v)) { cov[s] = true; ++count; }
+            }
+            else
+            {
+                cov[0] = insideTriangle(x, y, t.v);
+                count = cov[0] ? 1 : 0;
+            }
+            if (count == 0) continue;
 
             auto [alpha, beta, gamma] = computeBarycentric2D(x + 0.5f, y + 0.5f, t.v);
 
-            // 透视校正插值：v[i].w() 是裁剪空间 w（= 视空间 z）
+            // 透视校正深度插值
             float Z = 1.0f / (alpha / v[0].w() + beta / v[1].w() + gamma / v[2].w());
             float zp = alpha * v[0].z() / v[0].w()
                      + beta  * v[1].z() / v[1].w()
@@ -283,21 +326,47 @@ void rst::rasterizer::rasterize_triangle(const Triangle& t, const std::array<Eig
             zp *= Z;
 
             int ind = get_index(x, y);
-            if (zp < depth_buf[ind])
+
+            if (msaa)
             {
-                depth_buf[ind] = zp;
+                // ---- 逐采样点深度测试 ----
+                bool pass[4] = {false, false, false, false};
+                bool any = false;
+                for (int s = 0; s < 4; ++s)
+                {
+                    if (!cov[s]) continue;
+                    int si = s * N + ind;
+                    if (zp < msaa_depth[si]) { msaa_depth[si] = zp; pass[s] = true; any = true; }
+                }
+                if (!any) continue;
 
-                auto interpolated_color     = interpolate(alpha, beta, gamma, t.color[0], t.color[1], t.color[2], 1);
-                auto interpolated_normal    = interpolate(alpha, beta, gamma, t.normal[0], t.normal[1], t.normal[2], 1);
-                auto interpolated_texcoords = interpolate(alpha, beta, gamma, t.tex_coords[0], t.tex_coords[1], t.tex_coords[2], 1);
-                auto interpolated_shadingcoords = interpolate(alpha, beta, gamma, view_pos[0], view_pos[1], view_pos[2], 1);
+                // ---- 只着色一次，写入所有通过深度测试的采样点 ----
+                fragment_shader_payload payload(
+                    interpolate(alpha, beta, gamma, t.color[0], t.color[1], t.color[2], 1),
+                    interpolate(alpha, beta, gamma, t.normal[0], t.normal[1], t.normal[2], 1).normalized(),
+                    interpolate(alpha, beta, gamma, t.tex_coords[0], t.tex_coords[1], t.tex_coords[2], 1),
+                    texture ? &*texture : nullptr);
+                payload.view_pos = interpolate(alpha, beta, gamma, view_pos[0], view_pos[1], view_pos[2], 1);
 
-                fragment_shader_payload payload(interpolated_color, interpolated_normal.normalized(),
-                                                interpolated_texcoords, texture ? &*texture : nullptr);
-                payload.view_pos = interpolated_shadingcoords;
+                Eigen::Vector3f shaded = fragment_shader(payload);
+                for (int s = 0; s < 4; ++s)
+                    if (pass[s]) msaa_color[s * N + ind] = shaded;
+            }
+            else
+            {
+                if (zp < depth_buf[ind])
+                {
+                    depth_buf[ind] = zp;
 
-                auto pixel_color = fragment_shader(payload);
-                set_pixel(Vector2i(x, y), pixel_color);
+                    fragment_shader_payload payload(
+                        interpolate(alpha, beta, gamma, t.color[0], t.color[1], t.color[2], 1),
+                        interpolate(alpha, beta, gamma, t.normal[0], t.normal[1], t.normal[2], 1).normalized(),
+                        interpolate(alpha, beta, gamma, t.tex_coords[0], t.tex_coords[1], t.tex_coords[2], 1),
+                        texture ? &*texture : nullptr);
+                    payload.view_pos = interpolate(alpha, beta, gamma, view_pos[0], view_pos[1], view_pos[2], 1);
+
+                    set_pixel(Vector2i(x, y), fragment_shader(payload));
+                }
             }
         }
     }
@@ -327,12 +396,25 @@ void rst::rasterizer::clear(rst::Buffers buff)
     {
         std::fill(depth_buf.begin(), depth_buf.end(), std::numeric_limits<float>::infinity());
     }
+    if (msaa)
+    {
+        std::fill(msaa_depth.begin(), msaa_depth.end(), std::numeric_limits<float>::infinity());
+        std::fill(msaa_color.begin(), msaa_color.end(), Eigen::Vector3f(0, 0, 0));
+    }
 }
 
 rst::rasterizer::rasterizer(int w, int h) : width(w), height(h)
 {
     frame_buf.resize(w * h);
     depth_buf.resize(w * h);
+
+    const char* env = std::getenv("MSAA");
+    msaa = (env != nullptr && env[0] != '0');
+    if (msaa)
+    {
+        msaa_depth.assign(w * h * 4, std::numeric_limits<float>::infinity());
+        msaa_color.assign(w * h * 4, Eigen::Vector3f(0, 0, 0));
+    }
 
     texture = std::nullopt;
 }

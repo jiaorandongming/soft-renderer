@@ -110,6 +110,11 @@ namespace rst
 
         std::vector<Eigen::Vector3f> frame_buf;
         std::vector<float> depth_buf;
+
+        // MSAA：每像素 4 个采样点，各自独立存深度与颜色
+        bool msaa = false;
+        std::vector<float> msaa_depth;
+        std::vector<Eigen::Vector3f> msaa_color;
         int get_index(int x, int y);
 
         int width, height;
